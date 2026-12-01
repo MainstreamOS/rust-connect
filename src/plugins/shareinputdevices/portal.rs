@@ -45,7 +45,7 @@
 //!      with results.zones = `a(uuii)`, results.zone_set = `u`.
 //!   4. Compute the one barrier (pure: `barrier::plan_barrier`),
 //!      then SetPointerBarriers(session_handle, {handle_token},
-//!      [{barrier_id:1, position:[x1,y1,x2,y2] as `ai`}], zone_set) →
+//!      [{barrier_id:1, position:(x1,y1,x2,y2) as `(iiii)`}], zone_set) →
 //!      request → Response with results.failed_barriers = `au`. Empty
 //!      ⇒ success; non-empty ⇒ portal refused; the cpp logs and
 //!      continues (inputcapturesession.cpp:248-250) — same policy
@@ -270,9 +270,8 @@ impl Options {
     /// Built from the Rust tuple, NOT via `StructureBuilder`: that
     /// route wraps each field in a variant and puts `(vv)` on the
     /// wire, which a real portal rejects when it decodes the field
-    /// as a `(dd)`. Identical trap to the barrier `position` field,
-    /// which went out as `(vvvv)` instead of `ai` — see
-    /// `barrier_position`.
+    /// as a `(dd)`. The barrier `position` field has the same trap,
+    /// see `barrier_position`.
     pub fn insert_doubles(mut self, key: &str, x: f64, y: f64) -> Self {
         self.pairs.push((key.to_string(), Value::from((x, y))));
         self
@@ -381,16 +380,12 @@ fn decode_zones(results: &HashMap<String, OwnedValue>) -> Result<Zones> {
     Ok(Zones { zone_set, zones })
 }
 
-/// The `position` vardict value of a barrier entry: an `ai` array of
-/// `[x1, y1, x2, y2]`. Upstream sends `QVariant::fromValue(QList<int>
-/// {x1, y1, x2, y2})` (inputcapturesession.cpp:230), and Qt marshals
-/// QList<int> as a D-Bus ARRAY, not a struct — the StructureBuilder
-/// route is wrong here: it wraps each field in a variant, putting
-/// `(vvvv)` on the wire instead of `ai`.
+/// The `position` vardict value of a barrier entry: an `(iiii)` struct of
+/// `(x1, y1, x2, y2)` (spec InputCapture.xml `SetPointerBarriers`). The
+/// portal rejects an `ai` array as an invalid barrier payload. Built from
+/// the Rust tuple, since `StructureBuilder` would put `(vvvv)` on the wire.
 fn barrier_position(rect: &barrier::Barrier) -> Value<'static> {
-    Value::Array(zbus::zvariant::Array::from(vec![
-        rect.x1, rect.y1, rect.x2, rect.y2,
-    ]))
+    Value::from((rect.x1, rect.y1, rect.x2, rect.y2))
 }
 
 /// The portal's failure code for a non-zero Response is a u32:
@@ -1604,5 +1599,27 @@ mod release_cursor_position_tests {
         let (cx, cy) = release_cursor_position(100, 200, 50, -30);
         assert_eq!(cx, 150.0);
         assert_eq!(cy, 170.0);
+    }
+}
+
+#[cfg(test)]
+mod barrier_position_tests {
+    use super::*;
+
+    /// The portal decodes `position` as `(iiii)`; any other shape fails
+    /// SetPointerBarriers.
+    #[test]
+    fn test_barrier_position_is_iiii_struct() {
+        let rect = barrier::Barrier {
+            x1: 0,
+            y1: -5,
+            x2: 1919,
+            y2: 1079,
+        };
+        let value = barrier_position(&rect);
+        assert_eq!(value.value_signature().to_string(), "(iiii)");
+        let decoded: (i32, i32, i32, i32) =
+            value.try_into().expect("position must decode as (iiii)");
+        assert_eq!(decoded, (0, -5, 1919, 1079));
     }
 }

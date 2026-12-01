@@ -288,7 +288,7 @@ impl FakePortal {
     /// `StructureBuilder::add_field(Value::F64(..))` produces —
     /// fails this conversion and records `None`, exactly as the
     /// real portal would reject it. This is the same class of trap
-    /// the barrier `position` field hit (`(vvvv)` instead of `ai`).
+    /// the barrier `position` field hits (`(vvvv)` instead of `(iiii)`).
     #[zbus(name = "Release")]
     async fn release(
         &self,
@@ -315,26 +315,18 @@ impl FakePortal {
     ) -> zbus::fdo::Result<zbus::zvariant::OwnedObjectPath> {
         // Record the call incl. the first barrier's id + position so
         // the test can pin the wire encoding (the `aa{sv}` barrier
-        // entry is hand-built in portal.rs). Position must arrive as
-        // `ai` — QList<int> in upstream (inputcapturesession.cpp:230).
+        // entry is hand-built in portal.rs). Position must arrive as the
+        // spec's `(iiii)` struct; an `ai` array or `(vvvv)` records `None`.
         let (barrier_id, position) = barriers
             .first()
             .map(|entry| {
                 let id = entry
                     .get("barrier_id")
                     .and_then(|v| u32::try_from(v.clone()).ok());
-                let pos = entry.get("position").and_then(|v| match &**v {
-                    zbus::zvariant::Value::Array(arr) => {
-                        let mut nums = Vec::new();
-                        for item in arr.iter() {
-                            match item {
-                                zbus::zvariant::Value::I32(n) => nums.push(*n),
-                                _ => return None,
-                            }
-                        }
-                        (nums.len() == 4).then_some(nums)
-                    }
-                    _ => None,
+                let pos = entry.get("position").and_then(|v| {
+                    <(i32, i32, i32, i32)>::try_from(v.clone())
+                        .ok()
+                        .map(|(x1, y1, x2, y2)| vec![x1, y1, x2, y2])
                 });
                 (id, pos)
             })
@@ -535,8 +527,8 @@ async fn probe_fails_when_version_below_one() {
 /// Enable (ConnectToEIS strictly before Enable, spec), the
 /// capabilities=3 body, the session_handle carried through every
 /// call, and the hand-built `aa{sv}` barrier entry's wire contents —
-/// position as an `ai` array (QList<int> in upstream,
-/// inputcapturesession.cpp:230), with the Left-edge barrier on a
+/// position as an `(iiii)` struct (InputCapture.xml SetPointerBarriers),
+/// with the Left-edge barrier on a
 /// single zone being the vertical line x=0 from y=0 to the INCLUSIVE
 /// bottom y=1079 (the QRect quirk barrier.rs replicates).
 #[tokio::test(flavor = "multi_thread")]
@@ -751,7 +743,7 @@ async fn v1_session_aborts_on_empty_zones() {
 /// `StructureBuilder::add_field(Value::F64(..))` wraps each field in
 /// a variant, putting `(vv)` on the wire where the spec says `(dd)`
 /// (InputCapture.xml:337-345, cpp :278 `QPointF`) — the identical
-/// trap the barrier `position` field hit as `(vvvv)` instead of `ai`.
+/// trap the barrier `position` field hits as `(vvvv)` instead of `(iiii)`.
 /// A real portal decodes `cursor_position` as `(dd)` and rejects the
 /// variant-wrapped form, so every Release would fail against a live
 /// compositor while every existing test stayed green: nothing
