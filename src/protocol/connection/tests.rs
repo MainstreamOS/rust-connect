@@ -2949,3 +2949,101 @@ async fn test_capability_gating_wired_from_real_identity_exchange() {
     let received = remote_handle.await.expect("Value expected to be present");
     assert_eq!(received.packet_type, "kdeconnect.ping");
 }
+
+/// Desktop state fan-out goes only to paired peers: a peer that finished
+/// the TLS handshake but never paired is listed as connected, yet gets nothing.
+#[tokio::test]
+async fn test_fan_out_reaches_only_paired_peers() {
+    init_crypto();
+    let temp_dir = tempfile::TempDir::new().expect("Value expected to be present");
+    let cert_manager = Arc::new(CertificateManager::new(temp_dir.path().to_path_buf()));
+    cert_manager.init().expect("Value expected to be present");
+
+    let paired_id = "fanout-paired-aaaaaaaaaaaaaaaaaaaa".to_string();
+    let unpaired_id = "fanout-unpaired-aaaaaaaaaaaaaaaaaa".to_string();
+    let desktop_id = "fanout-desktop-aaaaaaaaaaaaaaaaaaa".to_string();
+
+    let paired: PairedIds = Arc::new(RwLock::new(HashMap::new()));
+    paired
+        .write()
+        .await
+        .insert(paired_id.clone(), chrono::Utc::now());
+    let desktop = Arc::new(
+        ConnectionManager::new(cert_manager.clone())
+            .expect("Value expected to be present")
+            .with_paired_source(paired),
+    );
+
+    let mut peers = Vec::new();
+    for peer_id in [&paired_id, &unpaired_id] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("Value expected to be present");
+        let addr = listener.local_addr().expect("Value expected to be present");
+        let peer_cm = Arc::new(
+            ConnectionManager::new(cert_manager.clone()).expect("Value expected to be present"),
+        );
+        peer_cm.set_device_identity(peer_id, "Peer");
+        let accept_cm = peer_cm.clone();
+        let accept_id = desktop_id.clone();
+        let accept = tokio::spawn(async move {
+            let (stream, _) = listener
+                .accept()
+                .await
+                .expect("Value expected to be present");
+            accept_cm
+                .accept_test(accept_id, stream)
+                .await
+                .expect("Value expected to be present")
+        });
+        desktop
+            .connect(peer_id, addr)
+            .await
+            .expect("Value expected to be present");
+        accept.await.expect("Value expected to be present");
+        peers.push(peer_cm);
+    }
+
+    let mut connected = desktop.connected_device_ids().await;
+    connected.sort();
+    assert_eq!(
+        connected,
+        vec![paired_id.clone(), unpaired_id.clone()],
+        "the list API still sees both connections"
+    );
+    let recipients = desktop.connected_paired_device_ids().await;
+    assert_eq!(recipients, vec![paired_id.clone()]);
+
+    let packet = Packet::new(
+        "kdeconnect.clipboard".to_string(),
+        serde_json::json!({ "content": "x" }),
+    );
+    for device_id in &recipients {
+        desktop
+            .send_packet(device_id, &packet)
+            .await
+            .expect("a paired peer must receive the fan-out");
+    }
+
+    let received = peers[0]
+        .recv_packet(&desktop_id)
+        .await
+        .expect("Value expected to be present");
+    assert_eq!(received.packet_type, "kdeconnect.clipboard");
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(300),
+            peers[1].recv_packet(&desktop_id)
+        )
+        .await
+        .is_err(),
+        "the unpaired peer must receive nothing"
+    );
+
+    // The pairing guard stays as the backstop for a direct send.
+    let err = desktop
+        .send_packet(&unpaired_id, &packet)
+        .await
+        .expect_err("a direct send to an unpaired peer must be refused");
+    assert!(matches!(err, Error::DeviceNotPaired(id) if id == unpaired_id));
+}

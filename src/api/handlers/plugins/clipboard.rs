@@ -87,7 +87,7 @@ pub async fn set_clipboard(
         serde_json::json!({ "content": content }),
     );
 
-    let device_ids = state.connection_manager.connected_device_ids().await;
+    let device_ids = state.connection_manager.connected_paired_device_ids().await;
     let mut failed = 0usize;
     for device_id in &device_ids {
         if let Err(e) = state
@@ -95,10 +95,11 @@ pub async fn set_clipboard(
             .send_packet(device_id, &packet)
             .await
         {
-            tracing::warn!(
-                device_id = %device_id,
-                error = %e,
-                "Failed to send clipboard packet"
+            state.connection_manager.log_fan_out_failure(
+                device_id,
+                &e,
+                "clipboard_api_send_failed",
+                "Failed to send clipboard packet",
             );
             failed += 1;
         }

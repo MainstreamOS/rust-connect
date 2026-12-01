@@ -841,16 +841,16 @@ impl ClipboardPlugin {
                         .map_or(0, str::len),
                     "Local clipboard changed, syncing to connected devices"
                 );
-                // Fan out to every connected device — same recipient set the
-                // REST API's set_clipboard uses
-                // (api/handlers/plugins/clipboard.rs:55-70).
-                for device_id in cm.connected_device_ids().await {
+                // Fan out to every paired, connected device, the same recipient
+                // set the REST API's set_clipboard uses
+                // (api/handlers/plugins/clipboard.rs).
+                for device_id in cm.connected_paired_device_ids().await {
                     if let Err(e) = cm.send_packet(&device_id, &packet).await {
-                        warn!(
-                            device_id = %device_id,
-                            error = %e,
-                            event = "clipboard_send_failed",
-                            "Failed to send clipboard packet"
+                        cm.log_fan_out_failure(
+                            &device_id,
+                            &e,
+                            "clipboard_send_failed",
+                            "Failed to send clipboard packet",
                         );
                     }
                 }

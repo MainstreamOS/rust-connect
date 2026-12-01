@@ -805,15 +805,15 @@ impl MprisPlugin {
                     }
                 };
                 let Some(packet) = packet else { continue };
-                // Fan out to every connected device — same recipient set the
-                // clipboard watcher uses (clipboard.rs try_start_watcher).
-                for device_id in cm.connected_device_ids().await {
+                // Fan out to every paired, connected device, the same recipient
+                // set the clipboard watcher uses (clipboard.rs try_start_watcher).
+                for device_id in cm.connected_paired_device_ids().await {
                     if let Err(e) = cm.send_packet(&device_id, &packet).await {
-                        warn!(
-                            device_id = %device_id,
-                            error = %e,
-                            event = "mpris_send_failed",
-                            "Failed to send MPRIS packet"
+                        cm.log_fan_out_failure(
+                            &device_id,
+                            &e,
+                            "mpris_send_failed",
+                            "Failed to send MPRIS packet",
                         );
                     }
                 }

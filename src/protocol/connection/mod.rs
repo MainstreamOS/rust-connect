@@ -1122,6 +1122,38 @@ impl ConnectionManager {
         connections.keys().cloned().collect()
     }
 
+    /// Recipients for desktop state fan-out (MPRIS, clipboard, volume):
+    /// connected peers that are also paired, since `send_packet` refuses
+    /// the rest. Without a wired pairing source it matches that guard and
+    /// returns every connection.
+    pub async fn connected_paired_device_ids(&self) -> Vec<DeviceId> {
+        let connected = self.connected_device_ids().await;
+        let Some(paired) = &self.paired_ids else {
+            return connected;
+        };
+        let paired = paired.read().await;
+        connected
+            .into_iter()
+            .filter(|id| paired.contains_key(id))
+            .collect()
+    }
+
+    /// Logs a failed fan-out send. A peer that unpaired after the recipients
+    /// were taken is routine, so only other errors warn.
+    pub fn log_fan_out_failure(
+        &self,
+        device_id: &DeviceId,
+        error: &Error,
+        event: &str,
+        message: &str,
+    ) {
+        if matches!(error, Error::DeviceNotPaired(_)) {
+            debug!(device_id = %device_id, event, "{message}: the device is not paired");
+        } else {
+            warn!(device_id = %device_id, error = %error, event, "{message}");
+        }
+    }
+
     pub async fn cleanup_stale_generations(&self) {
         let connected = self.connected_device_ids().await;
         let mut generations = self.generations.write().await;

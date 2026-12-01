@@ -882,7 +882,8 @@ async fn sync_peers(
     let Some(reg) = registry else {
         return;
     };
-    let connected = cm.connected_device_ids().await;
+    // A peer that pairs while connected is synced on the next tick.
+    let connected = cm.connected_paired_device_ids().await;
     synced.retain(|d| connected.contains(d));
     for dev in connected {
         if synced.contains(&dev) {
@@ -902,11 +903,11 @@ async fn sync_peers(
         if consumes {
             let list = build_sink_list_packet(live_sinks);
             if let Err(e) = cm.send_packet(&dev, &list).await {
-                tracing::warn!(
-                    device_id = %dev,
-                    error = %e,
-                    event = "systemvolume_initial_list_failed",
-                    "Failed to push initial sink list"
+                cm.log_fan_out_failure(
+                    &dev,
+                    &e,
+                    "systemvolume_initial_list_failed",
+                    "Failed to push initial sink list",
                 );
             }
         }
@@ -992,15 +993,15 @@ async fn push_local_state(
         sinks: new_map.values().cloned().collect(),
     });
 
-    // Push deltas to every connected device.
-    for device_id in cm.connected_device_ids().await {
+    // Push deltas to every paired, connected device.
+    for device_id in cm.connected_paired_device_ids().await {
         for pkt in &deltas {
             if let Err(e) = cm.send_packet(&device_id, pkt).await {
-                warn!(
-                    device_id = %device_id,
-                    error = %e,
-                    event = "systemvolume_send_delta_failed",
-                    "Failed to push systemvolume delta"
+                cm.log_fan_out_failure(
+                    &device_id,
+                    &e,
+                    "systemvolume_send_delta_failed",
+                    "Failed to push systemvolume delta",
                 );
             }
         }
@@ -1017,11 +1018,11 @@ async fn push_local_state(
                 serde_json::json!({ "sinkList": new_map.values().cloned().collect::<Vec<_>>() }),
             );
             if let Err(e) = cm.send_packet(&device_id, &list_packet).await {
-                warn!(
-                    device_id = %device_id,
-                    error = %e,
-                    event = "systemvolume_send_list_failed",
-                    "Failed to push systemvolume sink list"
+                cm.log_fan_out_failure(
+                    &device_id,
+                    &e,
+                    "systemvolume_send_list_failed",
+                    "Failed to push systemvolume sink list",
                 );
             }
         }
