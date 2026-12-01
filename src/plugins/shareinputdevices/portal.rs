@@ -61,8 +61,8 @@
 //!   (inputcapturesession.cpp:295-296). The M1 planner already
 //!   knows the configured edge so the caller composes the final
 //!   `ShareInputDevicesRequest` body.
-//! - `Deactivated(o, a{sv})` → log; no wire side-effect on M2.
-//! - `Disabled(o, a{sv})` → same.
+//! - `Deactivated(o, a{sv})` → forget the capture's activation_id.
+//! - `Disabled(o, a{sv})` → forget it and run the plugin teardown.
 //! - `ZonesChanged(o, a{sv})` → re-GetZones + re-SetPointerBarriers
 //!   (inputcapturesession.cpp:321-329). The portal says zones may be
 //!   invalidated by a monitor change; the cpp's only filter is
@@ -72,9 +72,9 @@
 //! **Release path** (inputcapturesession.cpp:275-279): the M1
 //! release callback invokes `PortalSession::release(deltax, deltay)`
 //! which calls `Release(session_handle, {cursor_position:
-//! barrier.p1() + (deltax, deltay)})`. The M2 release is
-//! position-only — the cpp does not read its own activation_id at
-//! release either (:275-279).
+//! barrier.p1() + (deltax, deltay), activation_id})` with the current
+//! capture's id, which xdg-desktop-portal-hyprland requires. With no
+//! capture active it sends nothing.
 //!
 //! **Teardown** (inputcapturesession.cpp:116-124): Session.Close +
 //! ei_unref. M2 does Close only; ei_unref is M3. M4 owns the receiver
@@ -478,6 +478,9 @@ pub struct PortalSession {
     /// replace the `Option`; the async `handle_activated` runs
     /// without the guard.
     pending_activation_id: Arc<Mutex<Option<u32>>>,
+    /// The id of the capture now in progress. The portal refuses a
+    /// Release without it and keeps the pointer and keyboard captured.
+    last_activation_id: Arc<Mutex<Option<u32>>>,
     edge: Edge,
     /// Sender for Activated events. The owner translates each into
     /// the M1 planner's `ShareInputDevicesRequest` body and pushes
@@ -512,6 +515,9 @@ pub struct PortalSession {
     /// closing the window structurally rather than with another
     /// flag.
     pending_disabled: Arc<std::sync::atomic::AtomicBool>,
+    /// Set once the Disabled teardown has run, so a portal Disabled that
+    /// follows a forced Disable does not run it a second time.
+    torn_down: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -760,6 +766,7 @@ impl PortalSession {
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let ei_receiver_slot: Arc<Mutex<Option<Arc<EiReceiver>>>> = Arc::new(Mutex::new(None));
         let pending_activation_id: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+        let last_activation_id: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
         // Late-binding slot for the portal `Disabled`-signal
         // callback (panel M4 round 2 fix — P2). The signal
         // handler reads it on Disabled; the plugin's
@@ -770,6 +777,7 @@ impl PortalSession {
         // Set when a Disabled signal arrives before the callback
         // is installed; consumed by `set_on_disabled` on install.
         let pending_disabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let torn_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
         spawn_signal_handler(
             signal_stream,
             conn.clone(),
@@ -780,9 +788,11 @@ impl PortalSession {
             activated_tx.clone(),
             ei_receiver_slot.clone(),
             pending_activation_id.clone(),
+            last_activation_id.clone(),
             shutdown_rx,
             on_disabled_slot.clone(),
             pending_disabled.clone(),
+            torn_down.clone(),
         );
 
         close_guard.defuse();
@@ -794,12 +804,14 @@ impl PortalSession {
             ei_fd: Some(ei_fd),
             ei_receiver_slot,
             pending_activation_id,
+            last_activation_id,
             edge,
             activated_tx,
             _shutdown_tx: Some(shutdown_tx),
             barrier_origin,
             on_disabled: on_disabled_slot,
             pending_disabled,
+            torn_down,
         })
     }
 
@@ -816,11 +828,39 @@ impl PortalSession {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let (cx, cy) = release_cursor_position(bx, by, deltax, deltay);
-        let opts = Options::new().insert_doubles("cursor_position", cx, cy);
+        let activation_id = self
+            .last_activation_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        // The portal refuses a Release with no capture to end, and refusal
+        // disables the whole session.
+        let Some(activation_id) = activation_id else {
+            debug!(
+                event = "shareinputdevices_portal_release_skipped",
+                "No capture in progress; Release not sent"
+            );
+            return Ok(());
+        };
+        let opts = Options::new()
+            .insert_doubles("cursor_position", cx, cy)
+            .insert_u32("activation_id", activation_id);
         let body = (self.session_handle.clone(), opts.into_body());
-        let _: () = call_input_capture(&self.conn, "Release", &body)
-            .await
-            .map_err(|e| internal(format!("Release call: {e}")))?;
+        if let Err(e) = call_input_capture::<_, ()>(&self.conn, "Release", &body).await {
+            // A capture that cannot be released leaves the user with no pointer
+            // or keyboard, so the session is disabled instead.
+            warn!(error = %e, event = "shareinputdevices_release_failed", "Portal Release failed; disabling capture");
+            let _: std::result::Result<(), _> = call_input_capture(
+                &self.conn,
+                "Disable",
+                &(self.session_handle.clone(), Options::new().into_body()),
+            )
+            .await;
+            // A client-side Disable gets no Disabled signal back, so the
+            // plugin teardown runs here or the session slot stays taken.
+            run_disabled_teardown(&self.torn_down, &self.on_disabled, &self.pending_disabled);
+            return Err(internal(format!("Release call: {e}")));
+        }
         debug!(
             deltax,
             deltay,
@@ -1178,6 +1218,7 @@ fn spawn_signal_handler(
     activated_tx: mpsc::UnboundedSender<ActivatedEvent>,
     ei_receiver_slot: Arc<Mutex<Option<Arc<EiReceiver>>>>,
     pending_activation_id: Arc<Mutex<Option<u32>>>,
+    last_activation_id: Arc<Mutex<Option<u32>>>,
     mut shutdown_rx: oneshot::Receiver<()>,
     // Late-binding slot for the `Disabled`-signal callback
     // (panel M4 round 2 fix — P2). `start` clones this Arc into
@@ -1189,6 +1230,7 @@ fn spawn_signal_handler(
     // when Disabled fires while the slot is empty; consumed by
     // `set_on_disabled` on install.
     pending_disabled: Arc<std::sync::atomic::AtomicBool>,
+    torn_down: Arc<std::sync::atomic::AtomicBool>,
 ) {
     tokio::spawn(async move {
         let iface: InterfaceName<'static> = INPUT_CAPTURE_IFACE.try_into().expect("iface parse");
@@ -1242,6 +1284,7 @@ fn spawn_signal_handler(
                                 &msg.body(),
                                 &activated_tx,
                                 &barrier_origin,
+                                &last_activation_id,
                             ) {
                                 // Step 2: drain the EI gate. The slot
                                 // is None while the M4 wiring is
@@ -1317,7 +1360,21 @@ fn spawn_signal_handler(
                             }
                         }
                         "Deactivated" => {
+                            let (_, opts): (OwnedObjectPath, HashMap<String, OwnedValue>) =
+                                msg.body().deserialize().unwrap_or_default();
+                            let ended = opts
+                                .get("activation_id")
+                                .and_then(|v| u32::try_from(v.clone()).ok());
+                            let mut last = last_activation_id
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            // A Deactivated for an older capture must not
+                            // forget the id of a newer one.
+                            if ended.is_none() || ended == *last {
+                                *last = None;
+                            }
                             debug!(event = "shareinputdevices_portal_deactivated",
+                                   activation_id = ?ended,
                                    "Portal Deactivated received");
                         }
                         "Disabled" => {
@@ -1350,26 +1407,10 @@ fn spawn_signal_handler(
                             // empty so deactivate never ran).
                             warn!(event = "shareinputdevices_portal_disabled",
                                   "Portal Disabled received; deactivating");
-                            let cb = {
-                                let slot = on_disabled_slot
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                slot.as_ref().cloned()
-                            };
-                            match cb {
-                                Some(cb) => cb(),
-                                None => {
-                                    pending_disabled.store(
-                                        true,
-                                        std::sync::atomic::Ordering::SeqCst,
-                                    );
-                                    warn!(
-                                        event = "shareinputdevices_portal_disabled_latched",
-                                        "Portal Disabled arrived before callback install; \
-                                         pending-disabled latch set, will fire on set_on_disabled"
-                                    );
-                                }
-                            }
+                            *last_activation_id
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = None;
+                            run_disabled_teardown(&torn_down, &on_disabled_slot, &pending_disabled);
                         }
                         "ZonesChanged" => {
                             let body = msg.body();
@@ -1418,10 +1459,43 @@ fn spawn_signal_handler(
     });
 }
 
+/// Run the plugin's Disabled teardown once per session, or latch it for
+/// `set_on_disabled` when the callback is not installed yet.
+fn run_disabled_teardown(
+    torn_down: &std::sync::atomic::AtomicBool,
+    on_disabled_slot: &DisabledCallbackSlot,
+    pending_disabled: &std::sync::atomic::AtomicBool,
+) {
+    if torn_down.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        debug!(
+            event = "shareinputdevices_disabled_teardown_already_ran",
+            "Disabled teardown already ran for this session"
+        );
+        return;
+    }
+    let cb = on_disabled_slot
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .cloned();
+    match cb {
+        Some(cb) => cb(),
+        None => {
+            pending_disabled.store(true, std::sync::atomic::Ordering::SeqCst);
+            warn!(
+                event = "shareinputdevices_portal_disabled_latched",
+                "Portal session disabled before callback install; \
+                 pending-disabled latch set, will fire on set_on_disabled"
+            );
+        }
+    }
+}
+
 fn handle_activated(
     body: &zbus::message::Body,
     activated_tx: &mpsc::UnboundedSender<ActivatedEvent>,
     barrier_origin: &Arc<Mutex<(i32, i32)>>,
+    last_activation_id: &Arc<Mutex<Option<u32>>>,
 ) -> Option<u32> {
     let (_, opts): (OwnedObjectPath, HashMap<String, OwnedValue>) = match body.deserialize() {
         Ok(v) => v,
@@ -1453,6 +1527,8 @@ fn handle_activated(
     let (bx, by) = *barrier_origin.lock().unwrap_or_else(|e| e.into_inner());
     let deltax = cursor_x - f64::from(bx);
     let deltay = cursor_y - f64::from(by);
+    // Stored before the consumer hears of the capture, so a release it sends at once finds the id.
+    *last_activation_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(activation_id);
     if let Err(e) = activated_tx.send(ActivatedEvent {
         activation_id,
         deltax,

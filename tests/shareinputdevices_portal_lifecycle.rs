@@ -110,7 +110,9 @@ enum Call {
     Release {
         session_handle: String,
         cursor_position: Option<(f64, f64)>,
+        activation_id: Option<u32>,
     },
+    Disable,
     SessionClose,
 }
 
@@ -138,6 +140,8 @@ struct FakePortalState {
     /// `take_ei_fd()` receives a real EIS peer, not a dead handle.
     /// `take()`'d on the call → at most one ConnectToEIS per test.
     pub connect_to_eis_socketpair: Option<std::os::fd::OwnedFd>,
+    /// Refuse every Release, as the portal does for an id it no longer knows.
+    pub refuse_release: bool,
 }
 
 /// The fake portal. Interface methods record the call, return a
@@ -298,10 +302,35 @@ impl FakePortal {
         let cursor_position = options
             .get("cursor_position")
             .and_then(|v| <(f64, f64)>::try_from(v.clone()).ok());
+        let activation_id = options
+            .get("activation_id")
+            .and_then(|v| u32::try_from(v.clone()).ok());
         self.state.lock().unwrap().calls.push(Call::Release {
             session_handle: session_handle.as_str().to_string(),
             cursor_position,
+            activation_id,
         });
+        // xdg-desktop-portal-hyprland refuses this and keeps the input captured.
+        if activation_id.is_none() {
+            return Err(zbus::fdo::Error::InvalidArgs(
+                "Release missing activation_id".into(),
+            ));
+        }
+        if self.state.lock().unwrap().refuse_release {
+            return Err(zbus::fdo::Error::InvalidArgs(
+                "Release for an unknown capture".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[zbus(name = "Disable")]
+    async fn disable(
+        &self,
+        _session_handle: zbus::zvariant::OwnedObjectPath,
+        _options: HashMap<String, OwnedValue>,
+    ) -> zbus::fdo::Result<()> {
+        self.state.lock().unwrap().calls.push(Call::Disable);
         Ok(())
     }
 
@@ -598,6 +627,7 @@ async fn v1_session_records_call_sequence_in_spec_order() {
             Call::SetPointerBarriers { .. } => "SetPointerBarriers",
             Call::Enable { .. } => "Enable",
             Call::Release { .. } => "Release",
+            Call::Disable => "Disable",
             Call::SessionClose => "SessionClose",
         })
         .collect();
@@ -725,6 +755,7 @@ async fn v1_session_aborts_on_empty_zones() {
             Call::SetPointerBarriers { .. } => "SetPointerBarriers",
             Call::Enable { .. } => "Enable",
             Call::Release { .. } => "Release",
+            Call::Disable => "Disable",
             Call::SessionClose => "SessionClose",
         })
         .collect();
@@ -793,7 +824,7 @@ async fn release_sends_cursor_position_as_dd_offset_from_barrier_origin() {
     );
 
     let conn = zbus::Connection::session().await.unwrap();
-    let (activated_tx, _activated_rx) = tokio::sync::mpsc::unbounded_channel::<
+    let (activated_tx, mut activated_rx) = tokio::sync::mpsc::unbounded_channel::<
         rust_connect::plugins::shareinputdevices::portal::ActivatedEvent,
     >();
 
@@ -809,6 +840,17 @@ async fn release_sends_cursor_position_as_dd_offset_from_barrier_origin() {
     .expect("PortalSession::start must complete well under the timeout")
     .expect("PortalSession::start must succeed with one real zone");
 
+    emit_activated(
+        &fake_conn,
+        "/org/freedesktop/portal/desktop/session/release1",
+        7,
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(2), activated_rx.recv())
+        .await
+        .expect("the session must see Activated")
+        .expect("Activated must reach the consumer");
+
     session
         .release(50, 100)
         .await
@@ -821,10 +863,17 @@ async fn release_sends_cursor_position_as_dd_offset_from_barrier_origin() {
             Call::Release {
                 session_handle,
                 cursor_position,
-            } => Some((session_handle.clone(), *cursor_position)),
+                activation_id,
+            } => Some((session_handle.clone(), *cursor_position, *activation_id)),
             _ => None,
         })
         .expect("release() must land a Release call on the portal interface");
+    assert_eq!(
+        release.2,
+        Some(7),
+        "Release must name the capture it ends; the portal refuses one without it \
+         and the pointer and keyboard stay captured"
+    );
 
     assert_eq!(
         release.0, "/org/freedesktop/portal/desktop/session/release1",
@@ -836,6 +885,355 @@ async fn release_sends_cursor_position_as_dd_offset_from_barrier_origin() {
         "cursor_position must decode as a (dd) carrying barrier.p1() + delta \
          = (100+50, 200+100); None means the value did not arrive as (dd) at \
          all — the (vv) StructureBuilder trap a real portal rejects"
+    );
+
+    session.close().await.expect("explicit close must succeed");
+}
+
+async fn emit_activated(conn: &zbus::Connection, session: &str, activation_id: u32) {
+    let session = zbus::zvariant::ObjectPath::from_string_unchecked(session.to_string());
+    let mut options: HashMap<&str, zbus::zvariant::Value> = HashMap::new();
+    options.insert("activation_id", zbus::zvariant::Value::U32(activation_id));
+    options.insert(
+        "cursor_position",
+        zbus::zvariant::Value::from((100.0f64, 300.0f64)),
+    );
+    options.insert("barrier_id", zbus::zvariant::Value::U32(1));
+    conn.emit_signal(
+        None::<&str>,
+        PORTAL_PATH_STR,
+        "org.freedesktop.portal.InputCapture",
+        "Activated",
+        &(session, options),
+    )
+    .await
+    .expect("emitting Activated must not fail");
+}
+
+async fn emit_session_signal(
+    conn: &zbus::Connection,
+    session: &str,
+    member: &str,
+    options: HashMap<&str, zbus::zvariant::Value<'_>>,
+) {
+    let session = zbus::zvariant::ObjectPath::from_string_unchecked(session.to_string());
+    conn.emit_signal(
+        None::<&str>,
+        PORTAL_PATH_STR,
+        "org.freedesktop.portal.InputCapture",
+        member,
+        &(session, options),
+    )
+    .await
+    .expect("emitting a session signal must not fail");
+}
+
+/// Wait until the session's signal handler has handled every signal sent
+/// so far: a ZonesChanged queued behind them makes it call GetZones.
+async fn drain_signal_handler(
+    fake_conn: &zbus::Connection,
+    state: &Arc<Mutex<FakePortalState>>,
+    session: &str,
+) {
+    let count = |state: &Arc<Mutex<FakePortalState>>| {
+        state
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|c| matches!(c, Call::GetZones { .. }))
+            .count()
+    };
+    let before = count(state);
+    emit_session_signal(fake_conn, session, "ZonesChanged", HashMap::new()).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while count(state) == before {
+        assert!(
+            Instant::now() < deadline,
+            "the signal handler never handled ZonesChanged"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Start a session against the fake, with its Session object served.
+async fn start_session(
+    state: &Arc<Mutex<FakePortalState>>,
+) -> (
+    zbus::Connection,
+    rust_connect::plugins::shareinputdevices::portal::PortalSession,
+    tokio::sync::mpsc::UnboundedReceiver<
+        rust_connect::plugins::shareinputdevices::portal::ActivatedEvent,
+    >,
+) {
+    let fake_conn = state
+        .lock()
+        .unwrap()
+        .conn
+        .clone()
+        .expect("setup() stores the fake's connection");
+    let session_path = zbus::zvariant::ObjectPath::from_string_unchecked(
+        state.lock().unwrap().session_handle.clone(),
+    );
+    fake_conn
+        .object_server()
+        .at(
+            session_path,
+            FakeSession {
+                state: state.clone(),
+            },
+        )
+        .await
+        .expect("session object registration must not error");
+
+    let conn = zbus::Connection::session().await.unwrap();
+    let (activated_tx, activated_rx) = tokio::sync::mpsc::unbounded_channel();
+    let session = tokio::time::timeout(
+        Duration::from_secs(5),
+        rust_connect::plugins::shareinputdevices::portal::PortalSession::start(
+            conn,
+            rust_connect::plugins::shareinputdevices::Edge::Left,
+            activated_tx,
+        ),
+    )
+    .await
+    .expect("PortalSession::start must complete well under the timeout")
+    .expect("PortalSession::start must succeed with one real zone");
+    (fake_conn, session, activated_rx)
+}
+
+fn count_calls(state: &Arc<Mutex<FakePortalState>>, pred: impl Fn(&Call) -> bool) -> usize {
+    state
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .filter(|c| pred(c))
+        .count()
+}
+
+/// A Release the portal refuses must not leave the user without a pointer and
+/// keyboard: the session is disabled instead, which ends the capture, and the
+/// plugin teardown runs once so the next capture can start on a fresh session.
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_release_disables_the_capture() {
+    const SESSION: &str = "/org/freedesktop/portal/desktop/session/refused1";
+    let _bus_lock = BUS.lock().await;
+    let state = Arc::new(Mutex::new(FakePortalState {
+        version: 1,
+        supported_caps: 3,
+        session_handle: SESSION.to_string(),
+        zones: vec![(1920, 1080, 0, 0)],
+        refuse_release: true,
+        ..Default::default()
+    }));
+    let Some(_daemon) = setup(state.clone()).await else {
+        return;
+    };
+    let (fake_conn, session, mut activated_rx) = start_session(&state).await;
+    let teardowns = Arc::new(AtomicU32::new(0));
+    let counter = teardowns.clone();
+    session.set_on_disabled(Arc::new(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+    }));
+
+    emit_activated(&fake_conn, SESSION, 7).await;
+    tokio::time::timeout(Duration::from_secs(2), activated_rx.recv())
+        .await
+        .expect("the session must see Activated")
+        .expect("Activated must reach the consumer");
+
+    assert!(
+        session.release(0, 0).await.is_err(),
+        "a refused Release must be reported"
+    );
+    assert_eq!(
+        count_calls(&state, |c| matches!(c, Call::Disable)),
+        1,
+        "a refused Release must be followed by Disable, which ends the capture"
+    );
+    assert_eq!(
+        teardowns.load(Ordering::SeqCst),
+        1,
+        "a forced Disable gets no Disabled signal back, so the teardown must run here"
+    );
+
+    // The portal may still report Disabled; the teardown must not run twice.
+    emit_session_signal(&fake_conn, SESSION, "Disabled", HashMap::new()).await;
+    drain_signal_handler(&fake_conn, &state, SESSION).await;
+    assert_eq!(
+        teardowns.load(Ordering::SeqCst),
+        1,
+        "the teardown must run once"
+    );
+
+    session.close().await.expect("explicit close must succeed");
+
+    // The plugin's teardown frees the slot for a new session; its capture
+    // must release normally.
+    state.lock().unwrap().refuse_release = false;
+    let (fake_conn, session, mut activated_rx) = start_session(&state).await;
+    emit_activated(&fake_conn, SESSION, 9).await;
+    tokio::time::timeout(Duration::from_secs(2), activated_rx.recv())
+        .await
+        .expect("the new session must see Activated")
+        .expect("Activated must reach the consumer");
+    session
+        .release(0, 0)
+        .await
+        .expect("the new session's Release must succeed");
+    let last_release = state
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .rev()
+        .find_map(|c| match c {
+            Call::Release { activation_id, .. } => Some(*activation_id),
+            _ => None,
+        });
+    assert_eq!(
+        last_release,
+        Some(Some(9)),
+        "Release must name the new capture"
+    );
+
+    session.close().await.expect("explicit close must succeed");
+}
+
+/// A phone release that arrives after the capture already ended must not
+/// reach the portal: its id is stale, the portal would refuse it, and the
+/// refusal disables the whole session.
+#[tokio::test(flavor = "multi_thread")]
+async fn release_after_deactivated_sends_nothing() {
+    const SESSION: &str = "/org/freedesktop/portal/desktop/session/deactivated1";
+    let _bus_lock = BUS.lock().await;
+    let state = Arc::new(Mutex::new(FakePortalState {
+        version: 1,
+        supported_caps: 3,
+        session_handle: SESSION.to_string(),
+        zones: vec![(1920, 1080, 0, 0)],
+        ..Default::default()
+    }));
+    let Some(_daemon) = setup(state.clone()).await else {
+        return;
+    };
+    let (fake_conn, session, mut activated_rx) = start_session(&state).await;
+
+    emit_activated(&fake_conn, SESSION, 7).await;
+    tokio::time::timeout(Duration::from_secs(2), activated_rx.recv())
+        .await
+        .expect("the session must see Activated")
+        .expect("Activated must reach the consumer");
+    let mut options: HashMap<&str, zbus::zvariant::Value> = HashMap::new();
+    options.insert("activation_id", zbus::zvariant::Value::U32(7));
+    emit_session_signal(&fake_conn, SESSION, "Deactivated", options).await;
+    drain_signal_handler(&fake_conn, &state, SESSION).await;
+
+    session
+        .release(0, 0)
+        .await
+        .expect("a release with no capture in progress is not an error");
+    assert_eq!(
+        count_calls(&state, |c| matches!(c, Call::Release { .. })),
+        0,
+        "no Release may go out once the capture has ended"
+    );
+    assert_eq!(
+        count_calls(&state, |c| matches!(c, Call::Disable)),
+        0,
+        "an ended capture must not disable the session"
+    );
+
+    session.close().await.expect("explicit close must succeed");
+}
+
+/// A Deactivated for an earlier capture must not forget a newer one: the
+/// phone's release for the newer capture still has to reach the portal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_deactivated_keeps_the_newer_capture() {
+    const SESSION: &str = "/org/freedesktop/portal/desktop/session/deactivated2";
+    let _bus_lock = BUS.lock().await;
+    let state = Arc::new(Mutex::new(FakePortalState {
+        version: 1,
+        supported_caps: 3,
+        session_handle: SESSION.to_string(),
+        zones: vec![(1920, 1080, 0, 0)],
+        ..Default::default()
+    }));
+    let Some(_daemon) = setup(state.clone()).await else {
+        return;
+    };
+    let (fake_conn, session, mut activated_rx) = start_session(&state).await;
+
+    for id in [7, 8] {
+        emit_activated(&fake_conn, SESSION, id).await;
+        tokio::time::timeout(Duration::from_secs(2), activated_rx.recv())
+            .await
+            .expect("the session must see Activated")
+            .expect("Activated must reach the consumer");
+    }
+    let mut options: HashMap<&str, zbus::zvariant::Value> = HashMap::new();
+    options.insert("activation_id", zbus::zvariant::Value::U32(7));
+    emit_session_signal(&fake_conn, SESSION, "Deactivated", options).await;
+    drain_signal_handler(&fake_conn, &state, SESSION).await;
+
+    session
+        .release(0, 0)
+        .await
+        .expect("the newer capture's Release must succeed");
+    let last_release = state
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .rev()
+        .find_map(|c| match c {
+            Call::Release { activation_id, .. } => Some(*activation_id),
+            _ => None,
+        });
+    assert_eq!(
+        last_release,
+        Some(Some(8)),
+        "Release must name the capture still in progress"
+    );
+
+    session.close().await.expect("explicit close must succeed");
+}
+
+/// Disabled ends any capture, so a phone release after it sends nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn release_after_disabled_sends_nothing() {
+    const SESSION: &str = "/org/freedesktop/portal/desktop/session/disabled1";
+    let _bus_lock = BUS.lock().await;
+    let state = Arc::new(Mutex::new(FakePortalState {
+        version: 1,
+        supported_caps: 3,
+        session_handle: SESSION.to_string(),
+        zones: vec![(1920, 1080, 0, 0)],
+        ..Default::default()
+    }));
+    let Some(_daemon) = setup(state.clone()).await else {
+        return;
+    };
+    let (fake_conn, session, mut activated_rx) = start_session(&state).await;
+
+    emit_activated(&fake_conn, SESSION, 7).await;
+    tokio::time::timeout(Duration::from_secs(2), activated_rx.recv())
+        .await
+        .expect("the session must see Activated")
+        .expect("Activated must reach the consumer");
+    emit_session_signal(&fake_conn, SESSION, "Disabled", HashMap::new()).await;
+    drain_signal_handler(&fake_conn, &state, SESSION).await;
+
+    session
+        .release(0, 0)
+        .await
+        .expect("a release after Disabled is not an error");
+    assert_eq!(
+        count_calls(&state, |c| matches!(c, Call::Release { .. })),
+        0,
+        "no Release may go out once the session is disabled"
     );
 
     session.close().await.expect("explicit close must succeed");
