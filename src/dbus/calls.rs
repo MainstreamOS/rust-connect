@@ -108,6 +108,7 @@ impl Context {
             ticker: None,
             is_cancel: false,
             silent: false,
+            unchanged_content: false,
             actions: if info.event == "ringing" {
                 Some(vec!["Mute Call".into()])
             } else {

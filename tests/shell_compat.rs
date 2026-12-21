@@ -3382,3 +3382,439 @@ async fn history_and_reconnect_replays_do_not_emit_new_incoming_messages() {
     );
     service.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repliable_notification_reply_uuid_churn_updates_reply_in_place_without_renotifying() {
+    let bus = Bus::new();
+    let temp = tempfile::tempdir().unwrap();
+    let app = state(temp.path()).await;
+    let phone = loopback_phone(&app).await;
+    let desktop = Desktop::default();
+    let seen = desktop.seen.clone();
+    let hints = desktop.hints.clone();
+    let _desktop_bus = zbus::connection::Builder::address(bus.address.as_str())
+        .unwrap()
+        .name("org.freedesktop.Notifications")
+        .unwrap()
+        .serve_at("/org/freedesktop/Notifications", desktop)
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let service = DBusService::on_connection(
+        app.clone(),
+        bus.connect(Some("org.kde.kdeconnect")).await,
+        temp.path().join("contacts"),
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let client = bus.connect(None).await;
+    let notifications = zbus::Proxy::new(
+        &client,
+        "org.kde.kdeconnect",
+        "/modules/kdeconnect/devices/phoneaaaaaaaaaaaaaaaaaaaaaaaaaaa/notifications",
+        "org.kde.kdeconnect.device.notifications",
+    )
+    .await
+    .unwrap();
+    let id = "0|com.google.android.apps.messaging|7|null|10001";
+    app.plugins
+        .notification
+        .handle_packet(
+            PHONE,
+            Packet::new(
+                "kdeconnect.notification".into(),
+                serde_json::json!({
+                    "id": id,
+                    "appName": "Messages",
+                    "title": "Alice",
+                    "text": "Are you free?",
+                    "time": "1700000000000",
+                    "requestReplyId": "reply-uuid-initial"
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    until(|| async { seen.lock().unwrap().len() == 1 }).await;
+    assert!(!hints.lock().unwrap()[0].contains_key("x-mainstream-silent"));
+    // Android mints a fresh random requestReplyId on wake/reconnect while content/time/icon stay identical.
+    app.plugins
+        .notification
+        .handle_packet(
+            PHONE,
+            Packet::new(
+                "kdeconnect.notification".into(),
+                serde_json::json!({
+                    "id": id,
+                    "appName": "Messages",
+                    "title": "Alice",
+                    "text": "Are you free?",
+                    "time": "1700000000000",
+                    "requestReplyId": "reply-uuid-rotated"
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    // Barrier notification proves the rotated-UUID packet was already processed by the D-Bus loop.
+    app.plugins
+        .notification
+        .handle_packet(
+            PHONE,
+            Packet::new(
+                "kdeconnect.notification".into(),
+                serde_json::json!({
+                    "id": "barrier-notif",
+                    "appName": "Notes",
+                    "title": "Sync",
+                    "text": "Barrier"
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    until(|| async { seen.lock().unwrap().len() == 2 }).await;
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    assert_eq!(seen.lock().unwrap()[1].0, "Sync");
+    let item = zbus::Proxy::new(
+        &client,
+        "org.kde.kdeconnect",
+        format!(
+            "/modules/kdeconnect/devices/phoneaaaaaaaaaaaaaaaaaaaaaaaaaaa/notifications/{}",
+            rust_connect::utils::compat::component(id)
+        ),
+        "org.kde.kdeconnect.device.notifications.notification",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        item.get_property::<String>("replyId").await.unwrap(),
+        "reply-uuid-rotated"
+    );
+    notifications
+        .call::<_, _, ()>("sendReply", &(id, "On my way"))
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(
+        Duration::from_secs(3),
+        phone.manager.recv_packet(&DESKTOP.into()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(reply.packet_type, "kdeconnect.notification.reply");
+    assert_eq!(
+        reply.body,
+        serde_json::json!({"requestReplyId": "reply-uuid-rotated", "message": "On my way"})
+    );
+    service.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn silent_notifications_and_replays_emit_mainstream_silent_hint_while_new_content_and_calls_do_not()
+{
+    let bus = Bus::new();
+    let temp = tempfile::tempdir().unwrap();
+    let app = state(temp.path()).await;
+    let desktop = Desktop::default();
+    let seen = desktop.seen.clone();
+    let hints = desktop.hints.clone();
+    let desktop_bus = zbus::connection::Builder::address(bus.address.as_str())
+        .unwrap()
+        .name("org.freedesktop.Notifications")
+        .unwrap()
+        .serve_at("/org/freedesktop/Notifications", desktop)
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let service = DBusService::on_connection(
+        app.clone(),
+        bus.connect(Some("org.kde.kdeconnect")).await,
+        temp.path().join("contacts"),
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let silent_packet = || {
+        Packet::new(
+            "kdeconnect.notification".into(),
+            serde_json::json!({
+                "id": "silent-sync-1",
+                "appName": "Messages",
+                "title": "Bob",
+                "text": "Synced while waking",
+                "time": "1700000000000",
+                "silent": true
+            }),
+        )
+    };
+    app.plugins
+        .notification
+        .handle_packet(PHONE, silent_packet())
+        .await
+        .unwrap();
+    until(|| async { seen.lock().unwrap().len() == 1 }).await;
+    {
+        let guard = hints.lock().unwrap();
+        assert_eq!(
+            bool::try_from(&guard[0]["x-mainstream-silent"]).unwrap(),
+            true
+        );
+        assert_eq!(bool::try_from(&guard[0]["suppress-sound"]).unwrap(), true);
+    }
+    // After a notification server restart (NameOwnerChanged), silent replay still emits x-mainstream-silent.
+    drop(desktop_bus);
+    let replay = Desktop::default();
+    let replay_seen = replay.seen.clone();
+    let replay_hints = replay.hints.clone();
+    let _restarted = zbus::connection::Builder::address(bus.address.as_str())
+        .unwrap()
+        .name("org.freedesktop.Notifications")
+        .unwrap()
+        .serve_at("/org/freedesktop/Notifications", replay)
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    until(|| async {
+        app.plugins
+            .notification
+            .handle_packet(PHONE, silent_packet())
+            .await
+            .unwrap();
+        !replay_seen.lock().unwrap().is_empty()
+    })
+    .await;
+    {
+        let guard = replay_hints.lock().unwrap();
+        assert_eq!(
+            bool::try_from(&guard[0]["x-mainstream-silent"]).unwrap(),
+            true
+        );
+        assert_eq!(bool::try_from(&guard[0]["suppress-sound"]).unwrap(), true);
+    }
+    let wait_for_body = |needle: &'static str| {
+        let seen = replay_seen.clone();
+        async move {
+            let mut found = None;
+            until(|| {
+                let seen = seen.clone();
+                let pos = seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .position(|(_, body, _)| body == needle);
+                found = pos;
+                async move { pos.is_some() }
+            })
+            .await;
+            found.unwrap()
+        }
+    };
+    // Genuinely new content (fresh id and updated text on an existing id) must NOT set x-mainstream-silent.
+    app.plugins
+        .notification
+        .handle_packet(
+            PHONE,
+            Packet::new(
+                "kdeconnect.notification".into(),
+                serde_json::json!({
+                    "id": "live-chat-1",
+                    "appName": "Signal",
+                    "title": "Carol",
+                    "text": "First message",
+                    "time": "1700000001000"
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    let idx = wait_for_body("First message").await;
+    assert!(!replay_hints.lock().unwrap()[idx].contains_key("x-mainstream-silent"));
+    assert!(!replay_hints.lock().unwrap()[idx].contains_key("suppress-sound"));
+
+    app.plugins
+        .notification
+        .handle_packet(
+            PHONE,
+            Packet::new(
+                "kdeconnect.notification".into(),
+                serde_json::json!({
+                    "id": "live-chat-1",
+                    "appName": "Signal",
+                    "title": "Carol",
+                    "text": "Second message with new text",
+                    "time": "1700000002000"
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    let idx = wait_for_body("Second message with new text").await;
+    assert!(!replay_hints.lock().unwrap()[idx].contains_key("x-mainstream-silent"));
+
+    // Incoming calls must never set x-mainstream-silent.
+    app.plugins
+        .telephony
+        .handle_packet(
+            PHONE,
+            Packet::new(
+                "kdeconnect.telephony".into(),
+                serde_json::json!({
+                    "event": "ringing",
+                    "phoneNumber": "+15550000001",
+                    "contactName": "Mom"
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    let idx = wait_for_body("Incoming call from Mom").await;
+    {
+        let guard = replay_hints.lock().unwrap();
+        assert_eq!(
+            <&str>::try_from(&guard[idx]["x-kde-eventId"]).unwrap(),
+            "callReceived"
+        );
+        assert!(!guard[idx].contains_key("x-mainstream-silent"));
+    }
+    service.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn identical_content_repost_with_bumped_time_sets_mainstream_silent_even_after_settle() {
+    let bus = Bus::new();
+    let temp = tempfile::tempdir().unwrap();
+    let app = state(temp.path()).await;
+    let _phone = loopback_phone(&app).await;
+    let desktop = Desktop::default();
+    let seen = desktop.seen.clone();
+    let hints = desktop.hints.clone();
+    let _desktop_bus = zbus::connection::Builder::address(bus.address.as_str())
+        .unwrap()
+        .name("org.freedesktop.Notifications")
+        .unwrap()
+        .serve_at("/org/freedesktop/Notifications", desktop)
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let service = DBusService::on_connection(
+        app.clone(),
+        bus.connect(Some("org.kde.kdeconnect")).await,
+        temp.path().join("contacts"),
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let client = bus.connect(None).await;
+    let proxy = zbus::Proxy::new(
+        &client,
+        "org.kde.kdeconnect",
+        "/modules/kdeconnect/devices/phoneaaaaaaaaaaaaaaaaaaaaaaaaaaa/notifications",
+        "org.kde.kdeconnect.device.notifications",
+    )
+    .await
+    .unwrap();
+    let gmail = |time: &str, text: &str| {
+        Packet::new(
+            "kdeconnect.notification".into(),
+            serde_json::json!({
+                "id": "gmail-1",
+                "appName": "Gmail",
+                "title": "Inbox",
+                "text": text,
+                "time": time,
+                "silent": false
+            }),
+        )
+    };
+    app.plugins
+        .notification
+        .handle_packet(PHONE, gmail("1700000000000", "Weekly digest"))
+        .await
+        .unwrap();
+    until(|| async { seen.lock().unwrap().len() == 1 }).await;
+    assert!(!hints.lock().unwrap()[0].contains_key("x-mainstream-silent"));
+
+    // Same content with bumped posted_at while still active: still calls Notify, tagged x-mainstream-silent.
+    app.plugins
+        .notification
+        .handle_packet(PHONE, gmail("1700000001000", "Weekly digest"))
+        .await
+        .unwrap();
+    until(|| async { seen.lock().unwrap().len() == 2 }).await;
+    {
+        let guard = hints.lock().unwrap();
+        assert_eq!(
+            i64::try_from(&guard[1]["x-mainstream-phone-time"]).unwrap(),
+            1700000001000
+        );
+        assert_eq!(
+            bool::try_from(&guard[1]["x-mainstream-silent"]).unwrap(),
+            true
+        );
+        assert!(!guard[1].contains_key("suppress-sound"));
+    }
+
+    // Disconnect + partial reconnect causes settle_notifications() to drop gmail-1 from Context.notifications,
+    // while NotificationPlugin.dedupe_shadow still remembers its content signature.
+    app.plugins.notification.on_disconnected(PHONE).await;
+    app.broadcaster
+        .broadcast(rust_connect::device::DeviceEvent::StateChanged {
+            device_id: PHONE.into(),
+            old_state: rust_connect::device::DeviceState::Disconnected,
+            new_state: rust_connect::device::DeviceState::Connected,
+        });
+    app.plugins
+        .notification
+        .handle_packet(PHONE, resent("other-kept"))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let active: Vec<String> = proxy.call("activeNotifications", &()).await.unwrap();
+            if active.len() == 1 && active[0] == rust_connect::utils::compat::component("other-kept")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Gmail re-posts the same content with silent:false and a fresh timestamp after settle.
+    let before_repost = seen.lock().unwrap().len();
+    app.plugins
+        .notification
+        .handle_packet(PHONE, gmail("1700000002000", "Weekly digest"))
+        .await
+        .unwrap();
+    until(|| async { seen.lock().unwrap().len() == before_repost + 1 }).await;
+    {
+        let guard = hints.lock().unwrap();
+        assert_eq!(
+            i64::try_from(&guard[before_repost]["x-mainstream-phone-time"]).unwrap(),
+            1700000002000
+        );
+        assert_eq!(
+            bool::try_from(&guard[before_repost]["x-mainstream-silent"]).unwrap(),
+            true
+        );
+        assert!(!guard[before_repost].contains_key("suppress-sound"));
+    }
+
+    // Genuinely new content on the same id clears x-mainstream-silent so the popup fires.
+    app.plugins
+        .notification
+        .handle_packet(PHONE, gmail("1700000003000", "Brand new email in thread"))
+        .await
+        .unwrap();
+    until(|| async { seen.lock().unwrap().len() == before_repost + 2 }).await;
+    assert!(!hints.lock().unwrap()[before_repost + 1].contains_key("x-mainstream-silent"));
+    service.stop().await;
+}

@@ -64,6 +64,7 @@ pub(crate) fn cancelled(device: &str, id: String) -> PluginEvent {
         ticker: None,
         is_cancel: true,
         silent: true,
+        unchanged_content: false,
         actions: None,
         conversation: None,
         group_name: None,
@@ -140,6 +141,7 @@ impl Context {
                 ticker: None,
                 is_cancel: false,
                 silent: n.silent,
+                unchanged_content: n.silent,
                 actions: n.actions,
                 conversation: n.conversation,
                 group_name: n.group_name,
@@ -204,6 +206,7 @@ impl Context {
             ticker,
             is_cancel,
             silent,
+            unchanged_content,
             actions,
             reply_id,
             icon_hash,
@@ -254,14 +257,15 @@ impl Context {
             &title,
             &text,
             &actions,
-            &reply_id,
+            reply_id.is_some(),
             &icon_hash,
             image.is_some(),
             posted_at,
         ))
         .unwrap_or_default();
         let notification_key = notification_key(&device_id, &id);
-        let dismissable = !id.starts_with("call:")
+        let call = id.starts_with("call:");
+        let dismissable = !call
             && self
                 .app
                 .plugins
@@ -366,6 +370,9 @@ impl Context {
         if silent {
             hints.insert("suppress-sound", OwnedValue::from(true));
         }
+        if !call && (silent || unchanged_content) {
+            hints.insert("x-mainstream-silent", OwnedValue::from(true));
+        }
         if let Some(hash) = icon_hash.as_deref() {
             hints.insert(
                 "x-mainstream-image-role",
@@ -389,7 +396,6 @@ impl Context {
             .await
             .get(&device_id)
             .and_then(|c| c.picture.clone());
-        let call = id.starts_with("call:");
         if call {
             hints.insert(
                 "x-kde-eventId",
