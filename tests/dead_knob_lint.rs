@@ -84,6 +84,10 @@ const KNOWN_FIELDS: &[(&str, &str)] = &[
         "runcommand",
         "src/app.rs:86 (AppState::new_inner — handed to plugins.runcommand.register_from_config, populates the desktop-global allowlist at boot)",
     ),
+    (
+        "shareinputdevices",
+        "src/bootstrap.rs:177 (maybe_enable_shareinputdevices — opts into the InputCapture portal backend at boot)",
+    ),
 ];
 
 #[test]

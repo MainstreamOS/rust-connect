@@ -47,6 +47,13 @@ pub struct AppSettings {
     /// changed by editing the config and restarting the daemon.
     #[serde(default)]
     pub runcommand: RuncommandConfig,
+    /// Opt-in configuration for the `shareinputdevices` producer plugin
+    /// (sliding the desktop cursor off a screen edge to control a paired
+    /// phone). Disabled by default so the daemon never arms Wayland
+    /// `InputCapture` pointer barriers unless explicitly enabled in
+    /// `config.toml` (`[shareinputdevices]\nenabled = true`).
+    #[serde(default)]
+    pub shareinputdevices: ShareInputDevicesConfig,
 }
 
 /// One entry under `[[runcommand.commands]]` in the config file. `key` is
@@ -75,6 +82,15 @@ pub struct RuncommandConfig {
     pub commands: Vec<RuncommandCommand>,
 }
 
+/// Section heading for the `shareinputdevices` producer plugin.
+/// Absent section deserializes to `enabled = false` so screen-edge
+/// `InputCapture` pointer barriers are strictly opt-in.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ShareInputDevicesConfig {
+    pub enabled: bool,
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         // RUST_CONNECT_DATA_DIR overrides the platform data dir — used by
@@ -98,6 +114,7 @@ impl Default for AppSettings {
             ui_enabled: DEFAULT_UI_ENABLED,
             allowed_origins: Vec::new(),
             runcommand: RuncommandConfig::default(),
+            shareinputdevices: ShareInputDevicesConfig::default(),
         }
     }
 }
@@ -552,6 +569,36 @@ command = "loginctl lock-session"
         assert_eq!(settings.runcommand.commands.len(), 2);
         assert!(settings.runcommand.commands[0].command.is_empty());
         assert_eq!(settings.runcommand.commands[1].command, "echo ok");
+    }
+
+    #[test]
+    fn test_shareinputdevices_section_absent_is_disabled() {
+        let temp = tempfile::TempDir::new().expect("Value expected to be present");
+        let path = temp.path().join("no-shareinputdevices.toml");
+        std::fs::write(&path, "device_name = \"minimal\"").expect("Value expected to be present");
+
+        let settings = AppSettings::load_from_file(&path).expect("Value expected to be present");
+        assert!(!settings.shareinputdevices.enabled);
+    }
+
+    #[test]
+    fn test_shareinputdevices_section_round_trip() {
+        let temp = tempfile::TempDir::new().expect("Value expected to be present");
+        let path = temp.path().join("shareinputdevices.toml");
+        std::fs::write(
+            &path,
+            "device_name = \"with-shareinput\"\n\n[shareinputdevices]\nenabled = true\n",
+        )
+        .expect("Value expected to be present");
+
+        let settings = AppSettings::load_from_file(&path).expect("Value expected to be present");
+        assert!(settings.shareinputdevices.enabled);
+
+        settings
+            .save_to_file(&path)
+            .expect("Value expected to be present");
+        let reloaded = AppSettings::load_from_file(&path).expect("Value expected to be present");
+        assert!(reloaded.shareinputdevices.enabled);
     }
 
     #[test]

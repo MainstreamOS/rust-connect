@@ -170,17 +170,11 @@ pub async fn create_state(settings: AppSettings) -> Result<Arc<AppState>> {
     state.plugins.systemvolume.enable_session_backend().await;
 
     // Gate for the shareinputdevices producer's InputCapture portal
-    // backend. Degrades with a log event when xdg-desktop-portal is
-    // unreachable / lacks the InputCapture interface / reports
-    // version < 1 / lacks keyboard+pointer capabilities. When the
-    // probe gate fails, is_backend_available() returns false and the
-    // plugin's outgoing capability stays un-advertised to peers —
-    // capability honesty is the contract.
-    state
-        .plugins
-        .shareinputdevices
-        .enable_session_backend()
-        .await;
+    // backend. Opt-in via `[shareinputdevices] enabled = true` in
+    // config.toml so default installs never arm screen-edge pointer
+    // barriers unexpectedly. When enabled, degrades with a log event if
+    // xdg-desktop-portal lacks InputCapture v1 with keyboard+pointer.
+    maybe_enable_shareinputdevices(&state).await;
 
     info!(
         device_name = %state.settings.device_name,
@@ -219,6 +213,21 @@ pub async fn create_state(settings: AppSettings) -> Result<Arc<AppState>> {
     }
 
     Ok(state)
+}
+
+async fn maybe_enable_shareinputdevices(state: &AppState) {
+    if state.settings.shareinputdevices.enabled {
+        state
+            .plugins
+            .shareinputdevices
+            .enable_session_backend()
+            .await;
+    } else {
+        info!(
+            event = "shareinputdevices_disabled",
+            "shareinputdevices disabled by default; set [shareinputdevices] enabled = true in config.toml to opt in"
+        );
+    }
 }
 
 /// Loads persisted device registry and pairing state from disk, then drops
@@ -360,5 +369,24 @@ mod tests {
 
         assert_eq!(settings.device_name, "from-default-path");
         assert_eq!(settings.api_port, 19090);
+    }
+
+    #[tokio::test]
+    async fn shareinputdevices_stays_inert_when_disabled_in_settings() {
+        use crate::plugins::Plugin;
+
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let settings = AppSettings::new_with_data_dir(temp.path().into());
+        assert!(!settings.shareinputdevices.enabled);
+
+        let state = AppState::new_without_input(settings).expect("state");
+        maybe_enable_shareinputdevices(&state).await;
+
+        assert!(!state.plugins.shareinputdevices.portal_backend_available());
+        assert!(state
+            .plugins
+            .shareinputdevices
+            .outgoing_capabilities()
+            .is_empty());
     }
 }
