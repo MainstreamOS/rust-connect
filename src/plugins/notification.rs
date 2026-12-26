@@ -32,6 +32,14 @@ const ICON_DIR_NAME: &str = "notification-icons";
 /// reconnect would re-dump the whole pile.)
 const DEDUPE_SHADOW_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
+/// Gmail removes its older notifications to make room for newer ones, then
+/// posts them all again later with fresh times.
+const RESTACKING_PACKAGE: &str = "com.google.android.gm";
+const WITHDRAWN_TTL: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+const MAX_WITHDRAWN: usize = 512;
+/// Phone post times this close belong to one restack.
+const RESTACK_WINDOW_MS: i64 = 2000;
+
 /// Escape peer-controlled text for the freedesktop notification server, whose
 /// body is a limited HTML subset: unescaped title/text would let a paired
 /// device inject markup and links into the local notification UI (phishing).
@@ -133,6 +141,7 @@ pub struct NotificationPlugin {
     /// content with the saved server id). Short-lived by TTL
     /// (`DEDUPE_SHADOW_TTL`).
     dedupe_shadow: Arc<RwLock<HashMap<(String, String), ShadowEntry>>>,
+    restack: RwLock<RestackState>,
     icon_root: PathBuf,
     icon_lru: Arc<RwLock<HashMap<String, VecDeque<String>>>>,
     max_icons_per_device: usize,
@@ -162,6 +171,21 @@ struct ShadowEntry {
     replaces_id: u32,
     /// Monotonic expiry; expired entries are pruned when encountered.
     expires: std::time::Instant,
+}
+
+/// What we remember about notifications of an app that restacks them.
+#[derive(Debug, Default)]
+struct RestackState {
+    /// Content hash and expiry of the notifications removed on either side.
+    withdrawn: HashMap<(String, String), (u64, std::time::Instant)>,
+    /// Per device, the phone's post time of the last one we had seen before.
+    last_seen: HashMap<String, i64>,
+}
+
+/// Whether the phone's notification key ("0|package|id|tag|uid") belongs to
+/// an app that restacks.
+fn restacks(id: &str) -> bool {
+    id.split('|').nth(1) == Some(RESTACKING_PACKAGE)
 }
 
 /// What the desktop side should do with an incoming notification.
@@ -245,6 +269,7 @@ impl NotificationPlugin {
             active: Arc::new(RwLock::new(HashMap::new())),
             dedupe: Arc::new(RwLock::new(HashMap::new())),
             dedupe_shadow: Arc::new(RwLock::new(HashMap::new())),
+            restack: RwLock::default(),
             icon_root: std::env::temp_dir().join("rust-connect-notification-icons"),
             icon_lru: Arc::new(RwLock::new(HashMap::new())),
             max_icons_per_device: MAX_ICONS_PER_DEVICE,
@@ -266,6 +291,7 @@ impl NotificationPlugin {
             active: Arc::new(RwLock::new(HashMap::new())),
             dedupe: Arc::new(RwLock::new(HashMap::new())),
             dedupe_shadow: Arc::new(RwLock::new(HashMap::new())),
+            restack: RwLock::default(),
             icon_root: std::env::temp_dir().join("rust-connect-notification-icons"),
             icon_lru: Arc::new(RwLock::new(HashMap::new())),
             max_icons_per_device: MAX_ICONS_PER_DEVICE,
@@ -612,6 +638,55 @@ impl NotificationPlugin {
         }
     }
 
+    /// Quiet a notification that a restack brought back unchanged. One that
+    /// comes back alone still posts: it can be a new message with the same text.
+    fn settle_restack(
+        &self,
+        device_id: &str,
+        id: &str,
+        signature: u64,
+        posted_at: Option<i64>,
+        action: DesktopAction,
+    ) -> DesktopAction {
+        let Some(posted_at) = posted_at.filter(|_| restacks(id)) else {
+            return action;
+        };
+        let mut restack = self.restack.write().unwrap_or_else(|e| e.into_inner());
+        let returned = action == DesktopAction::Post
+            && restack
+                .withdrawn
+                .get(&(device_id.to_string(), id.to_string()))
+                .is_some_and(|(seen, expires)| {
+                    *seen == signature && *expires > std::time::Instant::now()
+                });
+        if !returned && action != DesktopAction::Suppress {
+            return action;
+        }
+        let previous = restack.last_seen.insert(device_id.to_string(), posted_at);
+        if previous.is_some_and(|time| (posted_at - time).abs() <= RESTACK_WINDOW_MS) {
+            DesktopAction::Suppress
+        } else {
+            action
+        }
+    }
+
+    fn remember_withdrawn(&self, key: (String, String), signature: u64) {
+        let mut restack = self.restack.write().unwrap_or_else(|e| e.into_inner());
+        let withdrawn = &mut restack.withdrawn;
+        let now = std::time::Instant::now();
+        withdrawn.retain(|_, (_, expires)| *expires > now);
+        withdrawn.insert(key, (signature, now + WITHDRAWN_TTL));
+        if withdrawn.len() > MAX_WITHDRAWN {
+            let oldest = withdrawn
+                .iter()
+                .min_by_key(|(_, (_, expires))| *expires)
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                withdrawn.remove(&oldest);
+            }
+        }
+    }
+
     /// Fill in the server id after a successful post/replace.
     fn dedupe_record_shown(&self, device_id: &str, id: &str, replaces_id: u32) {
         let key = (device_id.to_string(), id.to_string());
@@ -628,7 +703,8 @@ impl NotificationPlugin {
     /// Drop the dedupe entry for a cancelled notification, returning the
     /// server id to close, if any. Also drops the shadow entry: cancel
     /// and dismiss must forget the notification completely across
-    /// disconnects (a future identical notification posts fresh).
+    /// disconnects (a future identical notification posts fresh). Only an
+    /// app that restacks leaves a content hash behind, for `settle_restack`.
     fn dedupe_take(&self, device_id: &str, id: &str) -> Option<u32> {
         let key = (device_id.to_string(), id.to_string());
         let mut dedupe = self.dedupe.write().unwrap_or_else(|e| e.into_inner());
@@ -636,9 +712,17 @@ impl NotificationPlugin {
             .dedupe_shadow
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        let replaces_id = dedupe.remove(&key).map(|entry| entry.replaces_id);
-        shadow.remove(&key);
-        replaces_id
+        let live = dedupe.remove(&key);
+        let shadowed = shadow.remove(&key);
+        drop(shadow);
+        drop(dedupe);
+        let signature = live
+            .map(|entry| entry.signature)
+            .or(shadowed.map(|entry| entry.signature));
+        if let Some(signature) = signature.filter(|_| restacks(id)) {
+            self.remember_withdrawn(key, signature);
+        }
+        live.map(|entry| entry.replaces_id)
     }
 
     pub fn get_history(&self, device_id: Option<&str>, limit: usize) -> Vec<NotificationEntry> {
@@ -732,7 +816,7 @@ impl NotificationPlugin {
 
         // Our own dismiss: the popup is already gone from the desktop, so
         // just forget the dedupe entry — a future identical notification
-        // must post fresh, not suppress.
+        // must post fresh, not suppress (unless a restack brings it back).
         let _ = self.dedupe_take(device_id, notification_id);
 
         self.plugin_events.broadcast(PluginEvent::Notification {
@@ -1008,7 +1092,9 @@ impl Plugin for NotificationPlugin {
             let action = if id.is_empty() {
                 DesktopAction::Post
             } else {
-                self.dedupe_track(device_id, id, content_signature(app_name, title, text))
+                let signature = content_signature(app_name, title, text);
+                let action = self.dedupe_track(device_id, id, signature);
+                self.settle_restack(device_id, id, signature, posted_at, action)
             };
             if matches!(action, DesktopAction::Suppress) {
                 // INFO, not debug: suppression is the observable oracle for
@@ -2675,5 +2761,199 @@ mod dedupe_bound_tests {
             0,
             "live dedupe must be cleared for the device after disconnect"
         );
+    }
+}
+
+#[cfg(test)]
+mod restack_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    const DEV: &str = "devabcdef0123456789abcdef01234567";
+    const NIGHT: i64 = 1_798_276_748_814;
+
+    struct Phone {
+        plugin: NotificationPlugin,
+        events: tokio::sync::broadcast::Receiver<PluginEvent>,
+    }
+
+    impl Phone {
+        fn new() -> Self {
+            let events = Arc::new(PluginEventBroadcaster::new(16, "plugin"));
+            Self {
+                events: events.subscribe(),
+                plugin: NotificationPlugin::new_without_desktop(events),
+            }
+        }
+
+        async fn send(&mut self, body: serde_json::Value) -> bool {
+            let packet = Packet::new("kdeconnect.notification".to_string(), body);
+            self.plugin.handle_packet(DEV, packet).await.unwrap();
+            match self.events.try_recv().unwrap() {
+                PluginEvent::Notification {
+                    unchanged_content, ..
+                } => unchanged_content,
+                other => panic!("unexpected event {other:?}"),
+            }
+        }
+
+        /// Whether the notification alerts on the desktop.
+        async fn posts(&mut self, id: &str, text: &str, time: Option<i64>) -> bool {
+            !self
+                .send(serde_json::json!({
+                    "id": id, "appName": "App", "title": "Sender", "text": text,
+                    "time": time.map(|time| time.to_string()),
+                }))
+                .await
+        }
+
+        async fn removes(&mut self, id: &str) {
+            self.send(serde_json::json!({ "id": id, "isCancel": true }))
+                .await;
+        }
+    }
+
+    fn mail(tag: &str) -> String {
+        format!("0|com.google.android.gm|{tag}|gig:1:CLASSIC_INBOX_ALL_MAIL|10254")
+    }
+
+    #[tokio::test]
+    async fn test_restacked_old_mail_stays_quiet_while_new_mail_alerts() {
+        let mut phone = Phone::new();
+        for (hour, tag) in ["oldest", "older", "kept"].iter().enumerate() {
+            let time = NIGHT - (40 - hour as i64) * 3_600_000;
+            assert!(phone.posts(&mail(tag), tag, Some(time)).await);
+        }
+        phone.removes(&mail("oldest")).await;
+        phone.removes(&mail("older")).await;
+
+        assert!(phone.posts(&mail("new"), "new", Some(NIGHT)).await);
+        assert!(!phone.posts(&mail("kept"), "kept", Some(NIGHT + 40)).await);
+        assert!(!phone.posts(&mail("older"), "older", Some(NIGHT + 80)).await);
+        assert!(
+            !phone
+                .posts(&mail("oldest"), "oldest", Some(NIGHT + 104))
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_stack_that_comes_back_whole_alerts_once() {
+        let mut phone = Phone::new();
+        for tag in ["a", "b", "c"] {
+            phone.posts(&mail(tag), tag, Some(NIGHT)).await;
+        }
+        for tag in ["a", "b", "c"] {
+            phone.removes(&mail(tag)).await;
+        }
+        phone.plugin.on_disconnected(DEV).await;
+
+        let later = NIGHT + 8 * 3_600_000;
+        assert!(phone.posts(&mail("a"), "a", Some(later)).await);
+        assert!(!phone.posts(&mail("b"), "b", Some(later + 30)).await);
+        assert!(!phone.posts(&mail("c"), "c", Some(later + 60)).await);
+    }
+
+    #[tokio::test]
+    async fn test_mail_that_comes_back_alone_or_changed_alerts() {
+        let mut phone = Phone::new();
+        for tag in ["same", "changed", "kept", "untimed"] {
+            phone
+                .posts(&mail(tag), "Backup finished", Some(NIGHT))
+                .await;
+        }
+        for tag in ["same", "changed", "untimed"] {
+            phone.removes(&mail(tag)).await;
+        }
+
+        let day = NIGHT + 24 * 3_600_000;
+        assert!(
+            phone
+                .posts(&mail("same"), "Backup finished", Some(day))
+                .await
+        );
+        assert!(
+            !phone
+                .posts(&mail("kept"), "Backup finished", Some(day + 9000))
+                .await
+        );
+        assert!(
+            phone
+                .posts(&mail("changed"), "Backup failed", Some(day + 9010))
+                .await
+        );
+        assert!(phone.posts(&mail("untimed"), "Backup finished", None).await);
+    }
+
+    #[tokio::test]
+    async fn test_other_apps_alert_when_they_come_back_in_a_batch() {
+        for package in ["com.google.android.calendar", "com.whatsapp"] {
+            let mut phone = Phone::new();
+            let back = format!("0|{package}|1|null|10001");
+            let kept = format!("0|{package}|2|null|10001");
+            phone.posts(&back, "Take pills", Some(NIGHT)).await;
+            phone.posts(&kept, "Stand-up", Some(NIGHT)).await;
+            phone.removes(&back).await;
+
+            let day = NIGHT + 24 * 3_600_000;
+            assert!(!phone.posts(&kept, "Stand-up", Some(day)).await);
+            assert!(phone.posts(&back, "Take pills", Some(day)).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_mail_dismissed_on_the_desktop_stays_quiet_in_a_restack() {
+        let mut phone = Phone::new();
+        for tag in ["dismissed", "kept"] {
+            phone.posts(&mail(tag), tag, Some(NIGHT)).await;
+        }
+        phone.plugin.dismiss(DEV, &mail("dismissed"));
+        phone.events.try_recv().unwrap();
+        phone.removes(&mail("dismissed")).await;
+
+        assert!(
+            !phone
+                .posts(&mail("kept"), "kept", Some(NIGHT + 60_000))
+                .await
+        );
+        assert!(
+            !phone
+                .posts(&mail("dismissed"), "dismissed", Some(NIGHT + 60_010))
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn test_removed_mail_is_forgotten_after_its_ttl_and_past_the_cap() {
+        let mut phone = Phone::new();
+        for tag in ["old", "kept"] {
+            phone.posts(&mail(tag), tag, Some(NIGHT)).await;
+        }
+        phone.removes(&mail("old")).await;
+        let key = (DEV.to_string(), mail("old"));
+        phone
+            .plugin
+            .restack
+            .write()
+            .unwrap()
+            .withdrawn
+            .get_mut(&key)
+            .unwrap()
+            .1 = std::time::Instant::now();
+        assert!(
+            !phone
+                .posts(&mail("kept"), "kept", Some(NIGHT + 60_000))
+                .await
+        );
+        assert!(phone.posts(&mail("old"), "old", Some(NIGHT + 60_010)).await);
+
+        for n in 0..MAX_WITHDRAWN + 50 {
+            let id = mail(&n.to_string());
+            phone.posts(&id, "flood", Some(NIGHT)).await;
+            phone.removes(&id).await;
+        }
+        let state = phone.plugin.restack.read().unwrap();
+        assert_eq!(state.withdrawn.len(), MAX_WITHDRAWN);
+        assert!(!state.withdrawn.contains_key(&(DEV.to_string(), mail("0"))));
     }
 }

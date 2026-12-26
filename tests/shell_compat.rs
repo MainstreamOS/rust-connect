@@ -3818,3 +3818,68 @@ async fn identical_content_repost_with_bumped_time_sets_mainstream_silent_even_a
     assert!(!hints.lock().unwrap()[before_repost + 1].contains_key("x-mainstream-silent"));
     service.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn old_mail_brought_back_by_a_gmail_restack_reaches_the_desktop_silent() {
+    let bus = Bus::new();
+    let temp = tempfile::tempdir().unwrap();
+    let app = state(temp.path()).await;
+    let desktop = Desktop::default();
+    let seen = desktop.seen.clone();
+    let hints = desktop.hints.clone();
+    let _desktop_bus = zbus::connection::Builder::address(bus.address.as_str())
+        .unwrap()
+        .name("org.freedesktop.Notifications")
+        .unwrap()
+        .serve_at("/org/freedesktop/Notifications", desktop)
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let service = DBusService::on_connection(
+        app.clone(),
+        bus.connect(Some("org.kde.kdeconnect")).await,
+        temp.path().join("contacts"),
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    // (mail, phone time, removed by the phone, arrives silent)
+    let steps = [
+        ("old", 1_700_000_000_000_i64, false, false),
+        ("kept", 1_700_000_060_000, false, false),
+        ("old", 0, true, false),
+        ("new", 1_700_090_000_000, false, false),
+        ("kept", 1_700_090_000_040, false, true),
+        ("old", 1_700_090_000_080, false, true),
+    ];
+    let mut shown = 0;
+    for (mail, time, removed, silent) in steps {
+        let id = format!("0|com.google.android.gm|{mail}|gig:1:INBOX|10254");
+        let body = if removed {
+            serde_json::json!({ "id": id, "isCancel": true })
+        } else {
+            serde_json::json!({
+                "id": id, "appName": "Gmail", "title": mail, "text": mail,
+                "time": time.to_string()
+            })
+        };
+        app.plugins
+            .notification
+            .handle_packet(PHONE, Packet::new("kdeconnect.notification".into(), body))
+            .await
+            .unwrap();
+        if removed {
+            continue;
+        }
+        shown += 1;
+        until(|| async { seen.lock().unwrap().len() == shown }).await;
+        assert_eq!(seen.lock().unwrap()[shown - 1].0, mail);
+        assert_eq!(
+            hints.lock().unwrap()[shown - 1].contains_key("x-mainstream-silent"),
+            silent,
+            "{mail} at {time}"
+        );
+    }
+    service.stop().await;
+}
